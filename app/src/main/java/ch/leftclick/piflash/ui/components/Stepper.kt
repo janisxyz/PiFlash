@@ -56,7 +56,7 @@ fun PiFlashStepper(
                     .weight(1f)
                     .then(
                         if (clickable) {
-                            Modifier.clickable(role = Role.Button) { onStepClick(index) }
+                            Modifier.clickable(role = Role.Button) { onStepClick?.invoke(index) }
                         } else {
                             Modifier
                         }
