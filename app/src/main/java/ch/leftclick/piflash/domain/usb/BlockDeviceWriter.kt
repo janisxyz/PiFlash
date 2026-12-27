@@ -677,7 +677,7 @@ class BlockDeviceWriter(
                     if (device.configurationCount > 0) connection.setConfiguration(device.getConfiguration(0))
                 }
             }
-            data class Candidate(val iface: UsbInterface, val inn: UsbEndpoint, val out: UsbEndpoint, val score: Int)
+            class Candidate(val iface: UsbInterface, val inn: UsbEndpoint, val out: UsbEndpoint, val score: Int)
             val candidates = ArrayList<Candidate>()
             for (i in 0 until device.interfaceCount) {
                 val iface = device.getInterface(i)

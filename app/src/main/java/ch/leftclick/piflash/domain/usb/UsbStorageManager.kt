@@ -19,7 +19,7 @@ class UsbStorageManager(private val context: Context) {
 
     companion object {
         const val ACTION_USB_PERMISSION = "ch.leftclick.piflash.USB_PERMISSION"
-        private const val USB_CLASS_MASS_STORAGE = UsbConstants.USB_CLASS_MASS_STORAGE
+        private val USB_CLASS_MASS_STORAGE = UsbConstants.USB_CLASS_MASS_STORAGE
     }
 
     private val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager

@@ -130,7 +130,7 @@ class SdCardFlasher(
                 val aligned = if (n % block == 0) n else {
                     val padded = ((n / block) + 1) * block
                     if (padded > buf.size) throw IllegalStateException("Pad overflow")
-                    java.util.Arrays.fill(buf, n, padded, 0)
+                    java.util.Arrays.fill(buf, n, padded, 0.toByte())
                     padded
                 }
                 // Streaming bound for unknown/underestimated sizes (pre-check
