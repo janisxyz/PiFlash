@@ -30,6 +30,8 @@ data class Sense(
     val notReady: Boolean get() = senseKey == Scsi.SENSE_NOT_READY
     val unitAttention: Boolean get() = senseKey == Scsi.SENSE_UNIT_ATTENTION
     val mediumNotPresent: Boolean get() = senseKey == Scsi.SENSE_NOT_READY && asc == 0x3A
+    /** True only for INVALID COMMAND OPERATION CODE: the command itself is not implemented. */
+    val unsupported: Boolean get() = Scsi.isUnsupported(senseKey, asc)
 }
 
 object Scsi {
@@ -68,6 +70,12 @@ object Scsi {
         cdb: ByteArray,
         cdbLength: Int = inferCdbLength(cdb)
     ): ByteArray {
+        // Never mask/truncate these: a masked LUN would silently address the wrong
+        // logical unit, and a truncated CDB length would send a different command.
+        require(dataLength >= 0) { "CBW data length must be >= 0" }
+        require(lun in 0..15) { "LUN must be in 0..15, was $lun" }
+        require(cdb.isNotEmpty()) { "CDB must not be empty" }
+        require(cdbLength in 1..16) { "CDB length must be in 1..16, was $cdbLength" }
         val buf = ByteBuffer.allocate(CBW_SIZE).order(ByteOrder.LITTLE_ENDIAN)
         buf.putInt(CBW_SIGNATURE)
         buf.putInt(tag)
@@ -116,6 +124,7 @@ object Scsi {
         byteArrayOf(0x1A, 0, 0x3F, 0, allocation.toByte(), 0)
 
     fun read10(lba: Long, blocks: Int): ByteArray {
+        requireLba10(lba, blocks)
         val cdb = ByteArray(10)
         cdb[0] = 0x28
         putBe32(cdb, 2, lba)
@@ -125,12 +134,46 @@ object Scsi {
     }
 
     fun write10(lba: Long, blocks: Int): ByteArray {
+        requireLba10(lba, blocks)
         val cdb = ByteArray(10)
         cdb[0] = 0x2A
         putBe32(cdb, 2, lba)
         cdb[7] = ((blocks ushr 8) and 0xFF).toByte()
         cdb[8] = (blocks and 0xFF).toByte()
         return cdb
+    }
+
+    /** READ(16): required once the LBA no longer fits READ(10)'s 32-bit field (>2 TiB at 512 B). */
+    fun read16(lba: Long, blocks: Int): ByteArray {
+        requireLba16(lba, blocks)
+        val cdb = ByteArray(16)
+        cdb[0] = 0x88.toByte()
+        putBe64(cdb, 2, lba)
+        putBe32(cdb, 10, blocks.toLong())
+        return cdb
+    }
+
+    /** WRITE(16): required once the LBA no longer fits WRITE(10)'s 32-bit field (>2 TiB at 512 B). */
+    fun write16(lba: Long, blocks: Int): ByteArray {
+        requireLba16(lba, blocks)
+        val cdb = ByteArray(16)
+        cdb[0] = 0x8A.toByte()
+        putBe64(cdb, 2, lba)
+        putBe32(cdb, 10, blocks.toLong())
+        return cdb
+    }
+
+    private fun requireLba10(lba: Long, blocks: Int) {
+        // putBe32 would otherwise truncate a >32-bit LBA and wrap the transfer
+        // back onto low LBAs, silently overwriting the start of the card.
+        require(lba in 0..0xFFFFFFFFL) { "LBA $lba does not fit READ/WRITE(10); use (16)" }
+        require(blocks in 1..0xFFFF) { "Block count $blocks does not fit READ/WRITE(10)" }
+        require(lba + blocks - 1 <= 0xFFFFFFFFL) { "Transfer crosses the READ/WRITE(10) LBA limit; use (16)" }
+    }
+
+    private fun requireLba16(lba: Long, blocks: Int) {
+        require(lba >= 0) { "LBA must be >= 0, was $lba" }
+        require(blocks >= 1) { "Block count must be >= 1, was $blocks" }
     }
 
     fun synchronizeCache10(): ByteArray {
@@ -169,12 +212,14 @@ object Scsi {
     }
 
     fun parseCapacity10(buf: ByteArray): Pair<Long, Int> {
+        require(buf.size >= 8) { "READ CAPACITY(10) reply too short: ${buf.size}" }
         val lastLba = be32(buf, 0)
         val block = be32(buf, 4).toInt()
         return lastLba to block
     }
 
     fun parseCapacity16(buf: ByteArray): Pair<Long, Int> {
+        require(buf.size >= 32) { "READ CAPACITY(16) reply too short: ${buf.size}" }
         val lastLba = be64(buf, 0)
         val block = be32(buf, 8).toInt()
         return lastLba to block
@@ -184,6 +229,14 @@ object Scsi {
         if (modeSense6.size < 3) return false
         return (modeSense6[2].toInt() and 0x80) != 0
     }
+
+    /**
+     * Genuinely unsupported command: ILLEGAL REQUEST / INVALID COMMAND OPERATION
+     * CODE (05/20/xx) only. Other ILLEGAL REQUESTs (bad field, LBA out of range,
+     * ...) are real failures and must surface, not be treated as "unsupported".
+     */
+    fun isUnsupported(senseKey: Int, asc: Int): Boolean =
+        senseKey == SENSE_ILLEGAL_REQUEST && asc == 0x20
 
     fun isRetryable(senseKey: Int, asc: Int, ascq: Int): Boolean {
         if (senseKey < 0) return true
@@ -227,6 +280,12 @@ object Scsi {
         cdb[off + 1] = ((value ushr 16) and 0xFF).toByte()
         cdb[off + 2] = ((value ushr 8) and 0xFF).toByte()
         cdb[off + 3] = (value and 0xFF).toByte()
+    }
+
+    private fun putBe64(cdb: ByteArray, off: Int, value: Long) {
+        for (i in 0 until 8) {
+            cdb[off + i] = ((value ushr (56 - i * 8)) and 0xFF).toByte()
+        }
     }
 
     private fun be32(b: ByteArray, o: Int): Long =

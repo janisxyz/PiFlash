@@ -6,7 +6,6 @@
         android:name="android.hardware.usb.host"
         android:required="true" />
 
-    <uses-permission android:name="android.permission.USB_PERMISSION" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
@@ -28,6 +27,7 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:theme="@style/Theme.PiFlash"
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|uiMode">
@@ -43,6 +43,9 @@
                 android:resource="@xml/usb_device_filter" />
         </activity>
 
+        <!-- stopWithTask=false: swiping the task away must not kill a flash.
+             The service is START_NOT_STICKY and self-stops with no active
+             session, so this cannot resurrect as a zombie after death. -->
         <service
             android:name=".domain.flash.FlashForegroundService"
             android:exported="false"

@@ -11,7 +11,10 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -22,7 +25,15 @@ class BlockDeviceWriter(
     private val usbInterface: UsbInterface,
     private val bulkIn: UsbEndpoint,
     private val bulkOut: UsbEndpoint,
-    private val lun: Int = 0
+    private val lun: Int = 0,
+    /**
+     * When true, [lun] is the LUN the user explicitly chose/confirmed: only that
+     * LUN is probed and written, and initialization fails if it is not ready.
+     * When false (legacy callers with no LUN choice), initialize() probes every
+     * LUN and only proceeds if exactly one has media ready; if several do, it
+     * refuses rather than guessing which card to erase.
+     */
+    private val requireExactLun: Boolean = false
 ) : AutoCloseable {
 
     var blockSize: Int = 512
@@ -31,6 +42,27 @@ class BlockDeviceWriter(
         private set
 
     private var activeLun: Int = lun
+
+    /** The LUN that will actually be read/written. Valid after [initialize]. */
+    val selectedLun: Int get() = activeLun
+
+    /** Highest LUN reported by GET MAX LUN. Valid after [initialize]. */
+    var maxLun: Int = 0
+        private set
+
+    /**
+     * Checked between blocking SCSI transfers (write/read chunks, retries,
+     * sync). The blocking calls themselves cannot be interrupted, but a set
+     * check stops the next transfer from starting after cancellation.
+     * SdCardFlasher binds this to its coroutine job; it stays bound for the
+     * configure phase that follows on the same writer/job.
+     */
+    @Volatile var cancellationCheck: (() -> Boolean)? = null
+
+    private fun checkCancelled() {
+        if (cancellationCheck?.invoke() == true) throw CancellationException("Cancelled")
+    }
+
     private var tag: Int = 1
     private val ioTimeoutMs = 5_000
     private val initTimeoutMs = 2_000
@@ -56,51 +88,105 @@ class BlockDeviceWriter(
             runCatching { onUsb(1_000) { connection.setInterface(usbInterface) } }
         }
         if (UsbOem.quirkyUsbStack) delay(200)
-        val maxLun = runCatching { getMaxLun() }.getOrDefault(0)
+        // Note: if GET MAX LUN itself fails we can only assume a single-LUN
+        // device (LUN 0); blindly probing 0..15 would wedge many readers.
+        maxLun = runCatching { getMaxLun() }.getOrDefault(0).coerceIn(0, 15)
+        if (requireExactLun && lun !in 0..maxLun) {
+            throw ScsiException(
+                "Chosen LUN $lun does not exist on this reader (max LUN $maxLun). " +
+                    "Refusing to write a different LUN than the one confirmed."
+            )
+        }
+        val candidates: List<Int> = if (requireExactLun) listOf(lun) else (0..maxLun).toList()
         var last: ScsiException? = null
-        var ready = false
-        for (tryLun in 0..maxLun) {
-            if (timedOut()) break
+        val readyLuns = mutableListOf<Int>()
+        var probedAll = true
+        for (tryLun in candidates) {
+            currentCoroutineContext().ensureActive()
+            if (timedOut()) {
+                probedAll = false
+                break
+            }
             try {
                 onStatus("Talking to reader (LUN $tryLun)…")
                 runCatching { inquiry(tryLun) }.onFailure {
                     Log.w(TAG, "INQUIRY LUN $tryLun failed: ${it.message}")
                 }
                 waitUntilReady(tryLun, onStatus, deadline)
-                activeLun = tryLun
-                ready = true
-                break
+                readyLuns += tryLun
+                // Keep probing the remaining LUNs (INQUIRY/TUR are read-only):
+                // stopping at the first ready LUN is how the wrong card in a
+                // multi-slot reader gets erased.
             } catch (e: ScsiException) {
                 last = e
-                if (e.asc == 0x3A && maxLun == 0) throw e
-                onStatus("LUN $tryLun not ready — resetting…")
-                resetRecovery()
+                if (e.asc == 0x3A || e.asc == 0x25) {
+                    // 0x3A medium not present / 0x25 logical unit not
+                    // supported: the device answered correctly, the bus is
+                    // healthy, no reset needed for this empty/absent slot.
+                    continue
+                }
+                if (readyLuns.isEmpty()) {
+                    onStatus("LUN $tryLun not ready — resetting…")
+                    resetRecovery()
+                }
             }
         }
-        if (!ready) {
-            throw last ?: ScsiException(
+        when {
+            readyLuns.size > 1 -> throw ScsiException(
+                "This reader has media ready on multiple LUNs (${readyLuns.joinToString()}). " +
+                    "PiFlash will not guess which one to erase: remove every card/drive " +
+                    "except the target SD card and retry."
+            )
+            readyLuns.isEmpty() -> throw last ?: ScsiException(
                 "The USB reader did not become ready in time. Unplug it, reinsert the SD card, and retry." +
                     if (UsbOem.quirkyUsbStack) "\n\n${UsbOem.otgHint}" else "",
                 retryable = true
             )
+            !probedAll && !requireExactLun -> throw ScsiException(
+                "Could not check every LUN on this reader in time, so PiFlash cannot " +
+                    "confirm LUN ${readyLuns.single()} is the only card present. " +
+                    "Remove any other cards/drives and retry.",
+                retryable = true
+            )
         }
-        onStatus("Reading card size…")
+        activeLun = readyLuns.single()
+        currentCoroutineContext().ensureActive()
+        // Re-confirm the chosen LUN is still ready after probing/resetting
+        // others, so the LUN bound here is the LUN that gets written.
+        execute(
+            Scsi.testUnitReady(), 0, true,
+            lun = activeLun, retries = 1, timeoutMs = initTimeoutMs
+        )
+        onStatus("Reading card size (LUN $activeLun)…")
         val (lastLba, size) = readCapacity(activeLun)
-        blockSize = size.coerceAtLeast(512)
+        if (size < 512 || size > 65536 || (size and (size - 1)) != 0) {
+            throw ScsiException("Reader reported an implausible block size ($size); refusing to write.")
+        }
+        if (lastLba < 0 || lastLba >= Long.MAX_VALUE / size) {
+            throw ScsiException("Reader reported an implausible capacity; refusing to write.")
+        }
+        blockSize = size
         capacityBytes = (lastLba + 1L) * blockSize
+        if (capacityBytes <= 0) {
+            throw ScsiException("Reader reported zero capacity; refusing to write.")
+        }
         if (isWriteProtected(activeLun)) {
             throw ScsiException("The SD card is write-protected. Slide the lock off and retry.")
         }
-        onStatus("Card ready · ${capacityBytes / (1024 * 1024)} MB")
+        onStatus("Card ready · LUN $activeLun · ${capacityBytes / (1024 * 1024)} MB")
     }
 
     fun writeBlocks(lba: Long, data: ByteArray, length: Int) {
-        require(length % blockSize == 0) { "Write length must be a multiple of $blockSize" }
+        checkCancelled()
+        require(length >= 0 && length % blockSize == 0) { "Write length must be a multiple of $blockSize" }
         require(length <= data.size)
+        if (length == 0) return
+        requireRange(lba, length / blockSize, "write")
         var offset = 0
         var at = lba
         var chunkBlocks = preferredWriteBlocks(length / blockSize)
         while (offset < length) {
+            checkCancelled()
             val blocks = minOf(chunkBlocks, (length - offset) / blockSize)
             val bytes = blocks * blockSize
             try {
@@ -119,24 +205,76 @@ class BlockDeviceWriter(
     }
 
     fun readBlocks(lba: Long, length: Int): ByteArray {
-        require(length % blockSize == 0)
+        checkCancelled()
+        require(length >= 0 && length % blockSize == 0) { "Read length must be a multiple of $blockSize" }
+        if (length == 0) return ByteArray(0)
+        requireRange(lba, length / blockSize, "read")
         val out = ByteArray(length)
-        execute(Scsi.read10(lba, length / blockSize), length, false, inBuf = out)
+        var offset = 0
+        var at = lba
+        while (offset < length) {
+            checkCancelled()
+            // Chunked: READ(10) block count is 16-bit, and one huge bulk
+            // transfer is neither cancellable nor reliable on quirky stacks.
+            val blocks = minOf(256, (length - offset) / blockSize)
+            val bytes = blocks * blockSize
+            val chunk = ByteArray(bytes)
+            execute(scsiReadCdb(at, blocks), bytes, false, inBuf = chunk)
+            chunk.copyInto(out, offset)
+            offset += bytes
+            at += blocks
+        }
         return out
     }
 
+    /**
+     * Flush the device write cache. A genuinely unsupported command
+     * (05/20/xx) is ignored inside execute(); every other failure —
+     * medium/hardware error, not ready, timeout — propagates, so callers
+     * never report success while data may still sit in volatile cache.
+     */
     fun synchronizeCache() {
-        try {
-            execute(Scsi.synchronizeCache10(), 0, true, ignoreUnsupported = true)
-        } catch (e: ScsiException) {
-            if (e.senseKey == Scsi.SENSE_ILLEGAL_REQUEST) return
-            Log.w(TAG, "SYNCHRONIZE CACHE failed: ${e.message}")
+        checkCancelled()
+        // Flushing a large dirty cache legitimately takes longer than the
+        // normal 5 s transfer timeout; give it room instead of failing (or,
+        // previously, silently swallowing the timeout).
+        execute(
+            Scsi.synchronizeCache10(), 0, true,
+            ignoreUnsupported = true, retries = 1, timeoutMs = SYNC_TIMEOUT_MS
+        )
+        checkCancelled()
+    }
+
+    /** Refuse any transfer outside the capacity learned in [initialize], before it starts. */
+    private fun requireRange(lba: Long, blocks: Int, op: String) {
+        require(lba >= 0) { "LBA must be >= 0, was $lba" }
+        require(blocks >= 1) { "Block count must be >= 1, was $blocks" }
+        if (capacityBytes <= 0) {
+            throw ScsiException(
+                "Card capacity is unknown (writer not initialized); refusing to $op blind."
+            )
+        }
+        val capacityBlocks = capacityBytes / blockSize
+        if (lba > capacityBlocks - blocks) {
+            throw ScsiException(
+                "Refusing to $op beyond the card: LBA $lba + $blocks blocks exceeds " +
+                    "$capacityBlocks blocks (LUN $activeLun)."
+            )
         }
     }
 
     private fun scsiWrite(lba: Long, data: ByteArray, length: Int) {
-        execute(Scsi.write10(lba, length / blockSize), length, true, outBuf = data)
+        val blocks = length / blockSize
+        val cdb = if (lba + blocks - 1 > 0xFFFFFFFFL) {
+            Scsi.write16(lba, blocks)
+        } else {
+            Scsi.write10(lba, blocks)
+        }
+        execute(cdb, length, true, outBuf = data)
     }
+
+    private fun scsiReadCdb(lba: Long, blocks: Int): ByteArray =
+        if (lba + blocks - 1 > 0xFFFFFFFFL) Scsi.read16(lba, blocks) else Scsi.read10(lba, blocks)
 
     private fun preferredWriteBlocks(total: Int): Int {
         val maxByPacket = ((bulkOut.maxPacketSize * 32) / blockSize).coerceAtLeast(1)
@@ -202,17 +340,35 @@ class BlockDeviceWriter(
 
     private fun readCapacity(useLun: Int): Pair<Long, Int> {
         val buf10 = ByteArray(8)
+        var saturated10 = false
         try {
             execute(Scsi.readCapacity10(), 8, false, inBuf = buf10, lun = useLun, retries = 3, timeoutMs = initTimeoutMs)
             val (last, size) = Scsi.parseCapacity10(buf10)
             if (last != 0xFFFFFFFFL && size > 0) return last to size
+            // 0xFFFFFFFF is the saturation marker: real capacity needs (16).
+            saturated10 = last == 0xFFFFFFFFL
         } catch (e: ScsiException) {
             Log.w(TAG, "READ CAPACITY(10) failed: ${e.message}")
         }
         val buf16 = ByteArray(32)
-        execute(Scsi.readCapacity16(), 32, false, inBuf = buf16, lun = useLun, retries = 2, timeoutMs = initTimeoutMs)
+        try {
+            execute(Scsi.readCapacity16(), 32, false, inBuf = buf16, lun = useLun, retries = 2, timeoutMs = initTimeoutMs)
+        } catch (e: ScsiException) {
+            if (saturated10) {
+                // Never guess/truncate capacity for a >2 TiB device: writing
+                // with a wrong capacity risks wrapping onto low LBAs.
+                throw ScsiException(
+                    "This card/drive is larger than 2 TiB and the reader does not " +
+                        "support READ CAPACITY(16), so its real size cannot be " +
+                        "confirmed. Refusing to write. (${e.message})",
+                    e.senseKey, e.asc, e.ascq
+                )
+            }
+            throw e
+        }
         val (last, size) = Scsi.parseCapacity16(buf16)
         if (size <= 0) throw ScsiException("READ CAPACITY returned block size 0")
+        if (last < 0) throw ScsiException("READ CAPACITY(16) returned an implausible last LBA; refusing to write.")
         return last to size
     }
 
@@ -240,6 +396,7 @@ class BlockDeviceWriter(
         var lastError: ScsiException? = null
         val attempts = retries + 1
         repeat(attempts) { attempt ->
+            checkCancelled()
             try {
                 lastOp = "SCSI op=0x${Integer.toHexString(cdb[0].toInt() and 0xFF)} lun=$lun len=$dataLength"
                 val expectedTag = sendCbw(dataLength, directionOut, cdb, lun, timeoutMs)
@@ -254,7 +411,7 @@ class BlockDeviceWriter(
                     Scsi.STATUS_FAILED, Scsi.STATUS_PHASE_ERROR -> {
                         if (csw.status == Scsi.STATUS_PHASE_ERROR) resetRecovery()
                         val sense = requestSense(lun)
-                        if (ignoreUnsupported && sense.senseKey == Scsi.SENSE_ILLEGAL_REQUEST) return
+                        if (ignoreUnsupported && sense.unsupported) return
                         val retryable = sense.retryable || csw.status == Scsi.STATUS_PHASE_ERROR
                         val ex = ScsiException(sense.message, sense.senseKey, sense.asc, sense.ascq, retryable)
                         if (retryable && attempt < attempts - 1) {
@@ -276,6 +433,7 @@ class BlockDeviceWriter(
             } catch (e: ScsiException) {
                 lastError = e
                 if (!e.retryable || attempt >= attempts - 1) throw e
+                checkCancelled()
                 resetRecovery()
                 Thread.sleep(30L * (attempt + 1))
             }
@@ -506,8 +664,14 @@ class BlockDeviceWriter(
 
     companion object {
         private const val TAG = "PiFlash.BOT"
+        private const val SYNC_TIMEOUT_MS = 30_000
 
-        fun from(device: UsbDevice, connection: UsbDeviceConnection): BlockDeviceWriter {
+        fun from(
+            device: UsbDevice,
+            connection: UsbDeviceConnection,
+            lun: Int = 0,
+            requireExactLun: Boolean = false
+        ): BlockDeviceWriter {
             if (!UsbOem.quirkyUsbStack) {
                 runCatching {
                     if (device.configurationCount > 0) connection.setConfiguration(device.getConfiguration(0))
@@ -534,7 +698,7 @@ class BlockDeviceWriter(
             }
             val best = candidates.maxByOrNull { it.score }
                 ?: throw ScsiException("No USB mass-storage Bulk-Only interface (UAS-only readers are not supported)")
-            return BlockDeviceWriter(connection, best.iface, best.inn, best.out)
+            return BlockDeviceWriter(connection, best.iface, best.inn, best.out, lun, requireExactLun)
         }
     }
 }
