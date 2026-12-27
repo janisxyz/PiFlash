@@ -1,9 +1,7 @@
 package ch.leftclick.piflash
 
-import android.Manifest
 import android.app.Application
-import android.content.pm.PackageManager
-import android.os.Build
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -14,7 +12,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
-import androidx.core.app.ActivityCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import ch.leftclick.piflash.ui.i18n.LocalUiText
@@ -27,21 +24,23 @@ import ch.leftclick.piflash.ui.viewmodel.FlashViewModelFactory
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (Build.VERSION.SDK_INT >= 33) {
-            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                ActivityCompat.requestPermissions(
-                    this,
-                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                    41
-                )
-            }
-        }
+        // POST_NOTIFICATIONS is requested at flash time with a rationale
+        // (see PiFlashNavHost), not on every cold start.
         enableEdgeToEdge()
         setContent {
             PiFlashAppRoot()
         }
+    }
+
+    /**
+     * singleTop: USB-attach and notification taps land here instead of
+     * stacking a second Activity/ViewModel over a running flash. Device
+     * changes are picked up by the ViewModel's USB observer; a running
+     * flash is re-attached from the Application-scoped session.
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
     }
 }
 

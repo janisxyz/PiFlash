@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbManager
 import android.os.Build
 import ch.leftclick.piflash.domain.model.UsbStorageDevice
@@ -18,7 +19,7 @@ class UsbStorageManager(private val context: Context) {
 
     companion object {
         const val ACTION_USB_PERMISSION = "ch.leftclick.piflash.USB_PERMISSION"
-        private const val USB_CLASS_MASS_STORAGE = UsbConstants.USB_CLASS_MASS_STORAGE
+        private val USB_CLASS_MASS_STORAGE = UsbConstants.USB_CLASS_MASS_STORAGE
     }
 
     private val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
@@ -56,11 +57,21 @@ class UsbStorageManager(private val context: Context) {
     fun listDevices(): List<UsbStorageDevice> {
         return usbManager.deviceList.values
             .filter { isMassStorage(it) }
+            // Stable order: the list must not reshuffle under the user's
+            // finger between selection and erase confirmation.
+            .sortedBy { it.deviceName }
             .map { device ->
+                val base = device.productName?.takeIf { it.isNotBlank() }
+                    ?: device.deviceName
+                // Surface the bus path so two identical readers (same product
+                // name/VID/PID) are distinguishable in the confirmation UI.
+                // The LUN cannot be known here without opening/claiming the
+                // device; BlockDeviceWriter surfaces/refuses on it at flash
+                // time (selectedLun, ambiguous-LUN refusal).
+                val busPath = device.deviceName.removePrefix("/dev/bus/")
                 UsbStorageDevice(
                     device = device,
-                    name = device.productName?.takeIf { it.isNotBlank() }
-                        ?: device.deviceName,
+                    name = if (base == device.deviceName) base else "$base · $busPath",
                     vendorId = device.vendorId,
                     productId = device.productId,
                     hasPermission = usbManager.hasPermission(device)
@@ -86,11 +97,19 @@ class UsbStorageManager(private val context: Context) {
         usbManager.requestPermission(device, pi)
     }
 
-    fun openDevice(device: UsbDevice) = usbManager.openDevice(device)
-        ?: throw IllegalStateException(
-            "Could not open USB device. Grant permission first." +
-                if (UsbOem.quirkyUsbStack) "\n\n${UsbOem.otgHint}" else ""
-        )
+    fun openDevice(device: UsbDevice): UsbDeviceConnection {
+        if (!usbManager.hasPermission(device)) {
+            throw IllegalStateException(
+                "No USB permission for ${device.deviceName}. Grant permission first." +
+                    if (UsbOem.quirkyUsbStack) "\n\n${UsbOem.otgHint}" else ""
+            )
+        }
+        return usbManager.openDevice(device)
+            ?: throw IllegalStateException(
+                "Could not open USB device. Grant permission first." +
+                    if (UsbOem.quirkyUsbStack) "\n\n${UsbOem.otgHint}" else ""
+            )
+    }
 
     private fun isMassStorage(device: UsbDevice): Boolean {
         if (device.deviceClass == USB_CLASS_MASS_STORAGE) return true
